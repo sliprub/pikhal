@@ -511,6 +511,112 @@ def delete_instance(vevent: icalendar.Event, instance: dt.datetime) -> None:
             vevent.add('RDATE', rdates)
 
 
+def delete_future_instances(vevent: icalendar.Event, instance: dt.datetime) -> None:
+    """modify the RRULE to end just before the specified instance
+    
+    This effectively deletes the specified instance and all future instances
+    """
+    import icalendar.prop
+    from dateutil.rrule import rrulestr
+    
+    
+    if 'RRULE' not in vevent:
+        return
+    
+    # Get the original RRULE
+    original_rrule = vevent['RRULE']
+    dtstart = vevent['DTSTART'].dt
+    
+    
+    # Calculate the date just before the instance we want to delete
+    try:
+        # Handle existing UNTIL values that might not be in UTC
+        rrule_str = original_rrule.to_ical().decode()
+        
+        # If DTSTART is timezone-aware and there's an existing UNTIL, we need to fix it
+        if hasattr(dtstart, 'tzinfo') and dtstart.tzinfo and 'UNTIL=' in rrule_str:
+            # Extract and fix the UNTIL value
+            import re
+            until_match = re.search(r'UNTIL=([^;\r\n]+)', rrule_str)
+            if until_match:
+                until_str = until_match.group(1)
+                # Parse the UNTIL date and convert to UTC if needed
+                from dateutil.parser import parse as parse_dt
+                try:
+                    until_dt = parse_dt(until_str)
+                    if not hasattr(until_dt, 'tzinfo') or not until_dt.tzinfo:
+                        # Assume it's in the same timezone as DTSTART
+                        until_dt = dtstart.tzinfo.localize(until_dt)
+                    # Convert to UTC
+                    until_dt_utc = until_dt.astimezone(dt.timezone.utc)
+                    until_str_utc = until_dt_utc.strftime('%Y%m%dT%H%M%SZ')
+                    rrule_str = rrule_str.replace(until_match.group(0), f'UNTIL={until_str_utc}')
+                except:
+                    pass
+        
+        # Create rrule object
+        rr = rrulestr(rrule_str, dtstart=dtstart)
+        
+        # Find the date/time we want to set as the UNTIL cutoff
+        # We want to end the recurrence just before the target instance
+        cutoff_date = instance - dt.timedelta(days=1)
+        
+        # Find the last occurrence that should remain (before target instance)
+        last_valid_occurrence = None
+        for occ in rr:
+            if occ >= instance:
+                break
+            last_valid_occurrence = occ
+        
+        
+        if last_valid_occurrence:
+            # Set UNTIL to the last valid occurrence
+            until_date = last_valid_occurrence
+            
+            # Handle timezone-aware vs naive datetime
+            # For RRULE UNTIL, if DTSTART is timezone-aware, UNTIL must be in UTC
+            if hasattr(dtstart, 'tzinfo') and dtstart.tzinfo:
+                # DTSTART is timezone-aware, so UNTIL must be in UTC
+                if hasattr(until_date, 'tzinfo') and until_date.tzinfo:
+                    # Convert to UTC
+                    until_date = until_date.astimezone(dt.timezone.utc)
+                else:
+                    # Make timezone-aware using DTSTART's timezone, then convert to UTC
+                    until_date = dtstart.tzinfo.localize(until_date)
+                    until_date = until_date.astimezone(dt.timezone.utc)
+            else:
+                # DTSTART is naive, so UNTIL should be naive too
+                if hasattr(until_date, 'tzinfo') and until_date.tzinfo:
+                    until_date = until_date.replace(tzinfo=None)
+            
+            # Create new RRULE with UNTIL set
+            new_rrule = original_rrule.copy()
+            # Remove COUNT if it exists, as UNTIL and COUNT are mutually exclusive
+            if 'COUNT' in new_rrule:
+                new_rrule.pop('COUNT')
+            new_rrule['UNTIL'] = until_date
+            
+            
+            # Replace the RRULE
+            vevent.pop('RRULE')
+            vevent.add('RRULE', new_rrule)
+            
+        else:
+            # Target instance is before or at the first occurrence, remove RRULE entirely
+            vevent.pop('RRULE')
+    
+    except Exception as e:
+        # If we can't parse the RRULE, fall back to adding EXDATE for this instance
+        delete_instance(vevent, instance)
+    
+    # Remove any RDATE entries at or after the target instance
+    if 'RDATE' in vevent:
+        rdates = [rdate for rdate in _get_all_properties(vevent, 'RDATE') if rdate < instance]
+        vevent.pop('RDATE')
+        if rdates:
+            vevent.add('RDATE', rdates)
+
+
 def sort_key(vevent: icalendar.Event) -> tuple[str, float]:
     """helper function to determine order of VEVENTS
     so that recurrence-id events come after the corresponding rrule event, etc

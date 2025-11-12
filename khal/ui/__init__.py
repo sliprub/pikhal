@@ -20,13 +20,17 @@
 # WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 import datetime as dt
+import json
 import logging
+import os
+import shutil
 import signal
 import sys
 from enum import IntEnum
 from typing import Literal, Optional
 
 import click
+import configobj
 import urwid
 
 from khal import plugins, utils
@@ -79,6 +83,7 @@ logger = logging.getLogger('khal')
 class DeletionType(IntEnum):
     ALL = 0
     INSTANCES = 1
+    FUTURE = 2
 
 
 class DateConversionError(Exception):
@@ -195,12 +200,35 @@ class U_Event(urwid.Text):
 
     @property
     def recuid(self) -> tuple[str, str]:
-        return (self.uid, self.event.recurrence_id)
+        # For recurring events, we need the recurrence ID to be the actual datetime
+        # of this specific instance, not the original DTSTART
+        if self.event.recurring and self.this_date is not None:
+            # Convert this_date to a datetime for the recurrence ID
+            if isinstance(self.this_date, dt.date) and not isinstance(self.this_date, dt.datetime):
+                # Use the original event's time but with this_date's date
+                if isinstance(self.event.start, dt.datetime):
+                    start_time = self.event.start.time()
+                    rec_id = dt.datetime.combine(self.this_date, start_time)
+                    # Make sure timezone info matches the original event
+                    if hasattr(self.event.start, 'tzinfo') and self.event.start.tzinfo:
+                        if hasattr(rec_id, 'tzinfo') and rec_id.tzinfo is None:
+                            rec_id = self.event.start.tzinfo.localize(rec_id)
+                        elif hasattr(rec_id, 'tzinfo') and rec_id.tzinfo != self.event.start.tzinfo:
+                            rec_id = rec_id.replace(tzinfo=self.event.start.tzinfo)
+                else:
+                    # All-day event
+                    rec_id = dt.datetime.combine(self.this_date, dt.time(0))
+                return (self.uid, str(rec_id))
+            elif isinstance(self.this_date, dt.datetime):
+                return (self.uid, str(self.this_date))
+        
+        return (self.uid, str(self.event.recurrence_id))
 
     def set_title(self, mark: str=' ') -> None:
         mark = {
             DeletionType.ALL: 'D',
             DeletionType.INSTANCES: 'd',
+            DeletionType.FUTURE: 'F',
             None: '',
         }[self.delete_status(self.recuid)]
         if self.relative:
@@ -241,6 +269,7 @@ class EventListBox(urwid.ListBox):
     def __init__(
             self, *args, parent, conf,
             delete_status, toggle_delete_instance, toggle_delete_all,
+            toggle_delete_future=None,
             set_focus_date_callback=None,
             **kwargs) -> None:
         self._init: bool = True
@@ -248,6 +277,7 @@ class EventListBox(urwid.ListBox):
         self.delete_status = delete_status
         self.toggle_delete_instance = toggle_delete_instance
         self.toggle_delete_all = toggle_delete_all
+        self.toggle_delete_future = toggle_delete_future
         self._conf = conf
         self._old_focus = None
         self.set_focus_date_callback = set_focus_date_callback
@@ -488,6 +518,8 @@ class DayWalker(urwid.SimpleFocusListWalker):
 
     def _get_events(self, day: dt.date) -> urwid.Widget:
         """get all events on day, return a DateListBox of `U_Event()`s """
+        # Always fetch fresh events to ensure filtering changes are immediately visible
+        
         event_list = []
         date_header = DateHeader(
             day=day,
@@ -495,15 +527,21 @@ class DayWalker(urwid.SimpleFocusListWalker):
             conf=self._conf,
         )
         event_list.append(urwid.AttrMap(date_header, 'date'))
-        self.events = sorted(self._collection.get_events_on(day))
+        
+        fresh_events = sorted(self._collection.get_events_on(day))
+        
         event_list.extend([
             urwid.AttrMap(
                 U_Event(event, conf=self._conf, this_date=day, delete_status=self.delete_status),
                 'calendar ' + event.calendar, 'reveal focus')
-            for event in self.events])
+            for event in fresh_events])
+        
+        # Store events for widget (some methods expect this)
+        self.events = fresh_events
+        
         return urwid.BoxAdapter(
             DateListBox(urwid.SimpleFocusListWalker(event_list), date=day),
-            (len(event_list) + 1) if self.events else 1
+            (len(event_list) + 1) if fresh_events else 1
         )
 
     def selectable(self) -> bool:
@@ -647,6 +685,7 @@ class EventColumn(urwid.WidgetWrap):
         self.delete_status = pane.delete_status
         self.toggle_delete_all = pane.toggle_delete_all
         self.toggle_delete_instance = pane.toggle_delete_instance
+        self.toggle_delete_future = pane.toggle_delete_future
         self.dlistbox: DListBox = elistbox
         self.container = urwid.Pile([self.dlistbox])
         urwid.WidgetWrap.__init__(self, self.container)
@@ -826,6 +865,12 @@ class EventColumn(urwid.WidgetWrap):
             self.refresh_titles(
                 event.event.start_local, event.event.end_local, event.event.recurring)
 
+        def delete_future(_):
+            self.toggle_delete_future(event.recuid)
+            self.pane.window.backtrack()
+            self.refresh_titles(
+                event.event.start_local, event.event.end_local, event.event.recurring)
+
         if event.event.readonly:
             self.pane.window.alert(
                 ('alert', f'Calendar {event.event.calendar} is read-only.'),
@@ -844,6 +889,7 @@ class EventColumn(urwid.WidgetWrap):
                 text='This is a recurring event.\nWhich instances do you want to delete?',
                 buttons=[
                     ('Only this', delete_this),
+                    ('This and future', delete_future),
                     ('All (past and future)', delete_all),
                     ('Abort', self.pane.window.backtrack),
                 ]
@@ -1065,7 +1111,7 @@ class ClassicView(Pane):
         self.window = None
         self._conf = conf
         self.collection = collection
-        self._deleted: dict[int, list[str]] = {DeletionType.ALL: [], DeletionType.INSTANCES: []}
+        self._deleted: dict[int, list[str]] = {DeletionType.ALL: [], DeletionType.INSTANCES: [], DeletionType.FUTURE: []}
 
         ContainerWidget = linebox[self._conf['view']['frame']]
         if self._conf['view']['dynamic_days']:
@@ -1081,6 +1127,7 @@ class ClassicView(Pane):
             delete_status=self.delete_status,
             toggle_delete_all=self.toggle_delete_all,
             toggle_delete_instance=self.toggle_delete_instance,
+            toggle_delete_future=self.toggle_delete_future,
             dynamic_days=self._conf['view']['dynamic_days'],
         )
         self.eventscolumn = ContainerWidget(
@@ -1114,11 +1161,15 @@ class ClassicView(Pane):
         )
         Pane.__init__(self, columns, title=title, description=description)
 
-    def delete_status(self, uid: str) -> Optional[DeletionType]:
-        if uid[0] in self._deleted[DeletionType.ALL]:
+    def delete_status(self, recuid: tuple[str, str]) -> Optional[DeletionType]:
+        uid, rec_id = recuid
+        recuid_str = uid + '\n' + str(rec_id)
+        if uid in self._deleted[DeletionType.ALL]:
             return DeletionType.ALL
-        elif uid in self._deleted[DeletionType.INSTANCES]:
+        elif recuid_str in self._deleted[DeletionType.INSTANCES]:
             return DeletionType.INSTANCES
+        elif recuid_str in self._deleted[DeletionType.FUTURE]:
+            return DeletionType.FUTURE
         else:
             return None
 
@@ -1129,14 +1180,50 @@ class ClassicView(Pane):
         else:
             self._deleted[DeletionType.ALL].append(uid)
 
-    def toggle_delete_instance(self, uid: str) -> None:
-        if uid in self._deleted[DeletionType.INSTANCES]:
-            self._deleted[DeletionType.INSTANCES].remove(uid)
+    def toggle_delete_instance(self, recuid: tuple[str, str]) -> None:
+        uid, rec_id = recuid
+        recuid_str = uid + '\n' + str(rec_id)
+        if recuid_str in self._deleted[DeletionType.INSTANCES]:
+            self._deleted[DeletionType.INSTANCES].remove(recuid_str)
         else:
-            self._deleted[DeletionType.INSTANCES].append(uid)
+            self._deleted[DeletionType.INSTANCES].append(recuid_str)
+
+    def toggle_delete_future(self, recuid: tuple[str, str]) -> None:
+        try:
+            from debug_log import log_debug
+            log_debug(f"toggle_delete_future called with recuid={recuid}")
+        except:
+            pass
+        
+        uid, rec_id = recuid
+        recuid_str = uid + '\n' + str(rec_id)
+        if recuid_str in self._deleted[DeletionType.FUTURE]:
+            self._deleted[DeletionType.FUTURE].remove(recuid_str)
+            try:
+                log_debug(f"Removed from future deletions: {recuid_str[:50]}...")
+            except:
+                pass
+        else:
+            self._deleted[DeletionType.FUTURE].append(recuid_str)
+            try:
+                log_debug(f"Added to future deletions: {recuid_str[:50]}...")
+            except:
+                pass
+
+    def has_unsaved_changes(self):
+        """Check if there are any unsaved changes (deletions)"""
+        return (len(self._deleted[DeletionType.ALL]) > 0 or 
+                len(self._deleted[DeletionType.INSTANCES]) > 0 or 
+                len(self._deleted[DeletionType.FUTURE]) > 0)
 
     def cleanup(self, data):
         """delete all events marked for deletion"""
+        try:
+            from debug_log import log_debug
+            log_debug(f"cleanup called with {len(self._deleted[DeletionType.ALL])} ALL, {len(self._deleted[DeletionType.INSTANCES])} INSTANCES, {len(self._deleted[DeletionType.FUTURE])} FUTURE deletions")
+        except:
+            pass
+        
         # If we delete several recuids from the same vevent, the etag will
         # change after each deletion. As we check for matching etags before
         # deleting, deleting any subsequent recuids will fail.
@@ -1146,15 +1233,54 @@ class ClassicView(Pane):
         for part in self._deleted[DeletionType.ALL]:
             account, href, etag = part.split('\n', 2)
             self.collection.delete(href, etag, account)
-        for part, rec_id in self._deleted[DeletionType.INSTANCES]:
-            account, href, etag = part.split('\n', 2)
+        for recuid_str in self._deleted[DeletionType.INSTANCES]:
+            parts = recuid_str.split('\n')
+            account, href, etag = parts[0:3]
+            rec_id_str = parts[3] if len(parts) > 3 else ''
+            # Parse datetime from string
+            from dateutil.parser import parse
+            rec_id = parse(rec_id_str) if rec_id_str else None
             etag = updated_etags.get(href) or etag
             event = self.collection.delete_instance(href, etag, account, rec_id)
             updated_etags[event.href] = event.etag
+        for recuid_str in self._deleted[DeletionType.FUTURE]:
+            try:
+                log_debug(f"Processing FUTURE deletion: {recuid_str[:100]}...")
+            except:
+                pass
+            parts = recuid_str.split('\n')
+            account, href, etag = parts[0:3]
+            rec_id_str = parts[3] if len(parts) > 3 else ''
+            # Parse datetime from string
+            from dateutil.parser import parse
+            rec_id = parse(rec_id_str) if rec_id_str else None
+            etag = updated_etags.get(href) or etag
+            try:
+                log_debug(f"Calling delete_future_instances with rec_id={rec_id}")
+            except:
+                pass
+            event = self.collection.delete_future_instances(href, etag, account, rec_id)
+            updated_etags[event.href] = event.etag
+            try:
+                log_debug(f"Successfully processed future deletion")
+            except:
+                pass
 
     def keypress(self, size: tuple[int], key: Optional[str]) -> Optional[str]:
         binds = self._conf['keybindings']
-        if key in binds['search']:
+        if key == 'T':  # Calendar toggle dialog
+            self._show_calendar_toggle_dialog()
+            return None
+        elif key == 'C':  # Create calendar dialog
+            self._show_create_calendar_dialog()
+            return None
+        elif key == 'D':  # Delete calendar dialog
+            self._show_delete_calendar_dialog()
+            return None
+        elif key == 'R':  # Recolor calendar dialog
+            self._show_change_calendar_color_dialog()
+            return None
+        elif key in binds['search']:
             self.search()
         return super().keypress(size, key)
 
@@ -1183,7 +1309,8 @@ class ClassicView(Pane):
             urwid.SimpleFocusListWalker(event_list), parent=self.eventscolumn, conf=self._conf,
             delete_status=self.delete_status,
             toggle_delete_all=self.toggle_delete_all,
-            toggle_delete_instance=self.toggle_delete_instance
+            toggle_delete_instance=self.toggle_delete_instance,
+            toggle_delete_future=self.toggle_delete_future
         )
         events = EventColumn(pane=self, elistbox=events)
         ContainerWidget = linebox[self._conf['view']['frame']]
@@ -1200,6 +1327,985 @@ class ClassicView(Pane):
         pane._conf = self._conf
         columns.set_focus_column(1)
         self.window.open(pane)
+
+    def _show_change_calendar_color_dialog(self):
+        """Show dialog to change calendar colors."""
+        from .widgets import Choice, NColumns, button
+        
+        calendar_names = [name for name in self.collection._calendars.keys() 
+                         if not name.startswith('_')]
+        
+        if not calendar_names:
+            self.window.alert(('alert', 'No calendars available to recolor!'))
+            return
+            
+        # Available colors for khal
+        color_options = [
+            'light red', 'dark red', 'light blue', 'dark blue', 
+            'light green', 'dark green', 'light cyan', 'dark cyan',
+            'light magenta', 'dark magenta', 'yellow', 'brown',
+            'white', 'black', 'light gray', 'dark gray'
+        ]
+        
+        # Decorator function to show calendars with their actual colors
+        def calendar_decorator(calendar_name):
+            try:
+                # Get the calendar's color from the collection
+                calendar_color = self.collection._calendars[calendar_name]['color']
+                # Return the calendar name - the Choice widget will handle coloring
+                return calendar_name
+            except:
+                return calendar_name
+        
+        # Decorator function to show colors with actual color formatting
+        def color_decorator(color_name):
+            # For colors that are valid attribute names, return them as-is
+            # The Choice widget will handle the coloring
+            return color_name
+        
+        calendar_choice = Choice(sorted(calendar_names), sorted(calendar_names)[0], decorate_func=calendar_decorator, calendar_collection=self.collection)
+        color_choice = Choice(color_options, 'light blue', decorate_func=color_decorator)
+        
+        def change_color(_):
+            selected_calendar = calendar_choice.active
+            selected_color = color_choice.active
+            
+            try:
+                self._change_calendar_color(selected_calendar, selected_color)
+                self.window.alert(('light green', f'Changed "{selected_calendar}" to {selected_color}'))
+                self.window.backtrack()
+                # Refresh the UI to show new colors
+                self._refresh_ui()
+            except Exception as e:
+                self.window.alert(('alert', f'Error changing color: {str(e)}'))
+        
+        def cancel(_):
+            self.window.backtrack()
+        
+        lines = [
+            urwid.Text("Change Calendar Color"),
+            urwid.Divider(),
+            urwid.Text("Calendar:"),
+            urwid.AttrMap(calendar_choice, 'popupper'),
+            urwid.Divider(),
+            urwid.Text("New Color:"),
+            urwid.AttrMap(color_choice, 'popupper'),
+            urwid.Divider(),
+            NColumns([
+                button('Change', on_press=change_color, padding_left=0),
+                button('Cancel', on_press=cancel, padding_right=0),
+            ], outermost=True)
+        ]
+        
+        overlay = urwid.Overlay(
+            urwid.LineBox(urwid.Pile(lines)), self,
+            'center', ('relative', 60), 'middle', ('relative', 70)
+        )
+        self.window.open(overlay)
+        
+    def _show_calendar_toggle_dialog(self):
+        """Show dialog to toggle calendar visibility."""
+        from .widgets import NColumns, button
+        
+        calendar_names = list(self.collection._calendars.keys())
+        checkboxes = []
+        for name in sorted(calendar_names):
+            is_visible = name not in self.collection._hidden_calendars
+            cb = urwid.CheckBox(name, state=is_visible)
+            checkboxes.append(cb)
+        
+        def apply_changes(_):
+            # Update the collection's hidden calendars
+            self.collection._hidden_calendars.clear()
+            for cb in checkboxes:
+                if not cb.state:
+                    self.collection._hidden_calendars.add(cb.label)
+            
+            # Rebuild the entire UI to reflect calendar filtering changes
+            self._refresh_ui()
+            
+            # Show status
+            if self.collection._hidden_calendars:
+                status = f"Hidden: {', '.join(sorted(self.collection._hidden_calendars))}"
+            else:
+                status = "All calendars visible"
+            self.window.update_header(status)
+            
+            self.window.backtrack()
+        
+        def cancel_changes(_):
+            self.window.backtrack()
+        
+        # Create and show the dialog
+        lines = [urwid.Text("Select calendars to display:")]
+        lines.append(urwid.Divider())
+        lines.extend([urwid.AttrMap(cb, 'calendar') for cb in checkboxes])
+        lines.append(urwid.Divider())
+        lines.append(NColumns([
+            button('Apply', on_press=apply_changes, padding_left=0),
+            button('Cancel', on_press=cancel_changes, padding_right=0),
+        ], outermost=True))
+        
+        overlay = urwid.Overlay(urwid.LineBox(urwid.Pile(lines)), self, 
+                               'center', ('relative', 50), 'middle', ('relative', 60))
+        self.window.open(overlay)
+    
+    def _show_create_calendar_dialog(self):
+        """Show dialog to create a new calendar."""
+        from .widgets import Choice, ExtendedEdit
+        from ..terminal import colored
+        
+        # Available colors for khal
+        color_options = [
+            'light red', 'dark red', 'light blue', 'dark blue', 
+            'light green', 'dark green', 'light cyan', 'dark cyan',
+            'light magenta', 'dark magenta', 'yellow', 'brown',
+            'white', 'black', 'light gray', 'dark gray'
+        ]
+        
+        # Create input fields
+        name_edit = ExtendedEdit("Calendar name: ")
+        color_choice = Choice(color_options, 'light blue')
+        
+        def create_calendar(_):
+            calendar_name = name_edit.get_edit_text().strip()
+            selected_color = color_choice.active
+            
+            if not calendar_name:
+                self.window.alert(('alert', 'Calendar name cannot be empty!'))
+                return
+            
+            if calendar_name in self.collection._calendars:
+                self.window.alert(('alert', f'Calendar "{calendar_name}" already exists!'))
+                return
+            
+            # Validate calendar name (no special characters that could cause issues)
+            import re
+            if not re.match(r'^[a-zA-Z0-9_-]+$', calendar_name):
+                self.window.alert(('alert', 'Calendar name can only contain letters, numbers, hyphens, and underscores!'))
+                return
+            
+            try:
+                self._create_calendar_files(calendar_name, selected_color)
+                self.window.alert(('light green', f'Calendar "{calendar_name}" created successfully!'))
+                self.window.backtrack()
+            except Exception as e:
+                self.window.alert(('alert', f'Error creating calendar: {str(e)}'))
+        
+        def cancel(_):
+            self.window.backtrack()
+        
+        # Create dialog layout
+        lines = [
+            urwid.Text("Create New Calendar"),
+            urwid.Divider(),
+            urwid.AttrMap(name_edit, 'edit', 'edit focused'),
+            urwid.Divider(),
+            urwid.Text("Color:"),
+            urwid.AttrMap(color_choice, 'popupper'),
+            urwid.Divider(),
+            NColumns([
+                button('Create', on_press=create_calendar, padding_left=0),
+                button('Cancel', on_press=cancel, padding_right=0),
+            ], outermost=True)
+        ]
+        
+        overlay = urwid.Overlay(
+            urwid.LineBox(urwid.Pile(lines)), self,
+            'center', ('relative', 60), 'middle', ('relative', 70)
+        )
+        self.window.open(overlay)
+    
+    def _detect_storage_backend(self):
+        """Detect whether we're using Radicale or local filesystem storage."""
+        # Check existing calendar paths to see what backend is being used
+        for cal_name, cal_config in self.collection._calendars.items():
+            path = cal_config.get('path', '')
+            if 'radicale' in path.lower():
+                return 'radicale'
+            if '.khal' in path or 'calendars' in path:
+                return 'local'
+        
+        # Check if Radicale service is available and running
+        import subprocess
+        try:
+            result = subprocess.run(['systemctl', '--user', 'is-active', 'radicale'], 
+                                  capture_output=True, check=False)
+            if result.returncode == 0:
+                # Radicale is running, check if base directory exists
+                radicale_base = os.path.expanduser('~/.local/share/radicale/collections/collection-root')
+                if os.path.exists(radicale_base):
+                    return 'radicale'
+        except:
+            pass
+        
+        # Also check if Radicale directory structure exists (even if service is not running)
+        radicale_base = os.path.expanduser('~/.local/share/radicale/collections/collection-root')
+        if os.path.exists(radicale_base):
+            # Check if there are user directories inside
+            try:
+                contents = os.listdir(radicale_base)
+                if contents:  # Has user directories
+                    return 'radicale'
+            except:
+                pass
+        
+        # Default to local storage
+        return 'local'
+    
+    def _get_radicale_user_path(self):
+        """Detect the Radicale user path from existing calendars or use current user."""
+        # First, try to detect from existing calendar paths
+        for cal_name, cal_config in self.collection._calendars.items():
+            path = cal_config.get('path', '')
+            if 'radicale' in path.lower() and 'collection-root' in path:
+                # Extract the user portion from existing path
+                # e.g., ~/.local/share/radicale/collections/collection-root/USERNAME/calendar
+                parts = path.split('collection-root/')
+                if len(parts) > 1:
+                    user_part = parts[1].split('/')[0]
+                    return user_part
+        
+        # If no existing calendars, use current username
+        import getpass
+        return getpass.getuser()
+    
+    def _get_backend_path(self, calendar_name, backend):
+        """Get the appropriate path for a calendar based on storage backend."""
+        if backend == 'radicale':
+            user_path = self._get_radicale_user_path()
+            return os.path.expanduser(f'~/.local/share/radicale/collections/collection-root/{user_path}/{calendar_name}')
+        else:
+            return os.path.expanduser(f'~/.khal/calendars/{calendar_name}')
+    
+    def _create_calendar_files(self, calendar_name, color):
+        """Create the necessary files and directories for a new calendar."""
+        import configobj
+        
+        # Detect which storage backend to use
+        backend = self._detect_storage_backend()
+        
+        # 1. Create the appropriate directory
+        calendar_path = self._get_backend_path(calendar_name, backend)
+        os.makedirs(calendar_path, exist_ok=True)
+        
+        # 2. Create CalDAV properties file if using Radicale
+        if backend == 'radicale':
+            self._create_radicale_props(calendar_path, calendar_name, color)
+        
+        # 3. Update khal config with appropriate path
+        self._update_khal_config(calendar_name, calendar_path, color)
+        
+        # 4. Restart Radicale service if using Radicale backend
+        if backend == 'radicale':
+            self._restart_radicale_service()
+        
+        # 5. Reload calendars in current collection
+        try:
+            self._reload_calendars(calendar_name, color, calendar_path)
+            self.window.alert(('light green', f'Calendar "{calendar_name}" created successfully ({backend} backend)!'))
+        except Exception as e:
+            self.window.alert(('light blue', f'Calendar created! Please restart ikhal to see it. (Reload error: {str(e)})'))
+    
+    def _create_radicale_props(self, calendar_path, calendar_name, color):
+        """Create .Radicale.props file for CalDAV integration."""
+        import json
+        
+        props_file = os.path.join(calendar_path, '.Radicale.props')
+        
+        # Convert khal color names to hex colors that match standard ANSI terminal colors
+        color_map = {
+            'light red': '#FF5555', 'dark red': '#AA0000',
+            'light blue': '#5555FF', 'dark blue': '#0000AA', 
+            'light green': '#55FF55', 'dark green': '#00AA00',
+            'light cyan': '#55FFFF', 'dark cyan': '#00AAAA',
+            'light magenta': '#FF55FF', 'dark magenta': '#AA00AA',
+            'yellow': '#FFFF55', 'brown': '#AA5500',
+            'white': '#FFFFFF', 'black': '#000000',
+            'light gray': '#AAAAAA', 'dark gray': '#555555'
+        }
+        hex_color = color_map.get(color, '#74B9FF')  # Default to light blue
+        
+        props = {
+            "tag": "VCALENDAR",
+            "D:displayname": calendar_name,
+            "ICAL:calendar-color": hex_color + "FF"  # Add alpha channel
+        }
+        
+        with open(props_file, 'w') as f:
+            json.dump(props, f)
+    
+    def _update_khal_config(self, calendar_name, calendar_path, color):
+        """Update khal config file with new calendar."""
+        config_path = os.path.expanduser('~/.config/khal/config')
+        
+        # Read the config to find the right place to insert
+        with open(config_path, 'r') as f:
+            lines = f.readlines()
+        
+        # Find the last calendar entry and insert after it
+        insert_index = None
+        for i, line in enumerate(lines):
+            if line.strip().startswith('[[') and line.strip().endswith(']]'):
+                # Find the end of this calendar section
+                j = i + 1
+                while j < len(lines) and not (lines[j].startswith('[') and not lines[j].startswith('[[')):  
+                    j += 1
+                insert_index = j
+        
+        if insert_index is None:
+            # No existing calendars, add after [calendars] section
+            for i, line in enumerate(lines):
+                if line.strip() == '[calendars]':
+                    insert_index = i + 2  # Skip the blank line
+                    break
+        
+        # Convert absolute path to relative path for cleaner config
+        relative_path = calendar_path.replace(os.path.expanduser('~'), '~')
+        
+        # Insert the new calendar
+        if insert_index is not None:
+            new_lines = [
+                f'[[{calendar_name}]]\n',
+                f'path = {relative_path}\n',
+                f'color = {color}\n',
+                '\n'
+            ]
+            lines[insert_index:insert_index] = new_lines
+            
+            # Write back to file
+            with open(config_path, 'w') as f:
+                f.writelines(lines)
+    
+    def _restart_radicale_service(self):
+        """Restart Radicale service if available."""
+        import subprocess
+        try:
+            result = subprocess.run(['systemctl', '--user', 'restart', 'radicale'], 
+                          capture_output=True, check=False)
+            if result.returncode != 0:
+                # Service restart failed, but that's not critical
+                pass
+        except:
+            # If systemctl fails, it's not critical - calendar will work in khal
+            pass
+    
+    def _change_calendar_color(self, calendar_name, new_color):
+        """Change the color of an existing calendar."""
+        import configobj
+        
+        # 1. Update khal config file
+        config_path = os.path.expanduser('~/.config/khal/config')
+        
+        # Read and update config
+        with open(config_path, 'r') as f:
+            lines = f.readlines()
+        
+        # Find the calendar section and update its color
+        updated = False
+        for i, line in enumerate(lines):
+            if line.strip() == f'[[{calendar_name}]]':
+                # Found the calendar, look for its color line
+                for j in range(i + 1, min(i + 5, len(lines))):
+                    if lines[j].startswith('color = '):
+                        lines[j] = f'color = {new_color}\n'
+                        updated = True
+                        break
+                break
+        
+        if not updated:
+            raise Exception(f'Could not find calendar "{calendar_name}" in config')
+        
+        # Write back to file
+        with open(config_path, 'w') as f:
+            f.writelines(lines)
+        
+        # 2. Update CalDAV properties if this is a Radicale calendar
+        calendar_path = None
+        for i, line in enumerate(lines):
+            if line.strip() == f'[[{calendar_name}]]':
+                # Find the path line
+                for j in range(i + 1, min(i + 5, len(lines))):
+                    if lines[j].startswith('path = '):
+                        calendar_path = lines[j].split('path = ')[1].strip()
+                        calendar_path = os.path.expanduser(calendar_path)
+                        break
+                break
+        
+        # Only update .Radicale.props if this is a Radicale calendar
+        if calendar_path and 'radicale' in calendar_path.lower() and os.path.exists(calendar_path):
+            self._update_radicale_color_props(calendar_path, new_color)
+        
+        # 3. Update the collection's calendar color in memory
+        if calendar_name in self.collection._calendars:
+            self.collection._calendars[calendar_name]['color'] = new_color
+    
+    def _update_radicale_color_props(self, calendar_path, new_color):
+        """Update .Radicale.props file with new color."""
+        import json
+        
+        # Convert khal color names to hex colors that match standard ANSI terminal colors
+        color_map = {
+            'light red': '#FF5555', 'dark red': '#AA0000',
+            'light blue': '#5555FF', 'dark blue': '#0000AA', 
+            'light green': '#55FF55', 'dark green': '#00AA00',
+            'light cyan': '#55FFFF', 'dark cyan': '#00AAAA',
+            'light magenta': '#FF55FF', 'dark magenta': '#AA00AA',
+            'yellow': '#FFFF55', 'brown': '#AA5500',
+            'white': '#FFFFFF', 'black': '#000000',
+            'light gray': '#AAAAAA', 'dark gray': '#555555'
+        }
+        hex_color = color_map.get(new_color, '#5555FF')  # Default to light blue
+        
+        props_file = os.path.join(calendar_path, '.Radicale.props')
+        if os.path.exists(props_file):
+            with open(props_file, 'r') as f:
+                props = json.load(f)
+            
+            props['ICAL:calendar-color'] = hex_color + 'FF'  # Add alpha channel
+            
+            with open(props_file, 'w') as f:
+                json.dump(props, f)
+    
+    def _reload_calendars(self, new_calendar_name, color, calendar_path):
+        """Reload the calendar collection to include the new calendar."""
+        from khal.khalendar.vdir import Vdir
+        
+        # Add the new calendar to the current collection
+        calendar_config = {
+            'name': new_calendar_name,
+            'path': calendar_path,
+            'color': color,
+            'readonly': False,
+            'addresses': [],  # Required field for calendar events
+            'ctype': 'calendar'  # Calendar type (vs 'birthdays')
+        }
+        
+        # Create the storage for the new calendar
+        try:
+            new_storage = Vdir(calendar_config['path'], '.ics')
+            self.collection._calendars[new_calendar_name] = calendar_config
+            self.collection._storages[new_calendar_name] = new_storage
+            
+            # Add to the backend calendar list (this adds it to the database)
+            sql_s = 'INSERT OR IGNORE INTO calendars (calendar, resource) VALUES (?, ?);'
+            stuple = (new_calendar_name, '')
+            self.collection._backend.sql_ex(sql_s, stuple)
+            
+            # Update the backend's calendar list
+            if new_calendar_name not in self.collection._backend.calendars:
+                self.collection._backend.calendars.append(new_calendar_name)
+            
+            # Refresh the UI to show the new calendar
+            self._refresh_ui()
+            
+        except Exception as e:
+            # If reload fails, that's okay - the calendar was still created successfully
+            raise e
+    
+    def _show_delete_calendar_dialog(self):
+        """Show dialog to select and delete a calendar with multiple safety confirmations."""
+        from .widgets import Choice
+        
+        # Get list of calendars (exclude readonly ones like Birthdays)
+        deletable_calendars = []
+        for name, config in self.collection._calendars.items():
+            if not config.get('readonly', False):
+                deletable_calendars.append(name)
+        
+        if not deletable_calendars:
+            self.window.alert(('alert', 'No calendars available for deletion!'))
+            return
+        
+        # Create calendar selection dropdown
+        calendar_choice = Choice(deletable_calendars, deletable_calendars[0])
+        
+        def proceed_to_confirmation(_):
+            selected_calendar = calendar_choice.active
+            self._show_deletion_warning(selected_calendar)
+        
+        def cancel(_):
+            self.window.backtrack()
+        
+        # Create selection dialog
+        lines = [
+            urwid.Text("⚠️  DELETE CALENDAR ⚠️"),
+            urwid.Divider(),
+            urwid.Text("Select calendar to delete:"),
+            urwid.Divider(),
+            urwid.AttrMap(calendar_choice, 'popupper'),
+            urwid.Divider(),
+            urwid.Text("⚠️  This will PERMANENTLY delete the calendar and ALL its events!"),
+            urwid.Divider(),
+            NColumns([
+                button('Continue', on_press=proceed_to_confirmation, padding_left=0),
+                button('Cancel', on_press=cancel, padding_right=0),
+            ], outermost=True)
+        ]
+        
+        overlay = urwid.Overlay(
+            urwid.LineBox(urwid.Pile(lines), title="⚠️  WARNING ⚠️"), self,
+            'center', ('relative', 70), 'middle', ('relative', 80)
+        )
+        self.window.open(overlay)
+    
+    def _show_deletion_warning(self, calendar_name):
+        """Show critical warning and require typing calendar name to confirm."""
+        from .widgets import ExtendedEdit
+        
+        # Check if this is a synced calendar and customize warning
+        sync_type = self._detect_sync_type(calendar_name)
+        
+        if sync_type:
+            service_name = sync_type.replace('_', ' ').title()
+            event_info = f"This will stop {service_name} sync and remove all local sync data.\nYour {service_name} online will NOT be affected.\nAll sync components (tokens, configs, timers) will be removed."
+        else:
+            try:
+                event_count = len(list(self.collection.get_events_on(dt.date.today())))
+                event_info = f"This calendar and all its events will be deleted forever."
+            except:
+                event_info = "This calendar and all its events will be deleted forever."
+        
+        # Create name confirmation field
+        name_edit = ExtendedEdit(f"Type '{calendar_name}' to confirm: ")
+        
+        def confirm_deletion(_):
+            typed_name = name_edit.get_edit_text().strip()
+            if typed_name != calendar_name:
+                self.window.alert(('alert', f'Names do not match! You typed "{typed_name}" but need to type "{calendar_name}"'))
+                return
+            
+            # Final confirmation before deletion
+            self._perform_calendar_deletion(calendar_name)
+        
+        def cancel(_):
+            self.window.backtrack()
+            self.window.backtrack()  # Go back two levels
+        
+        # Create critical warning dialog
+        lines = [
+            urwid.Text("🚨 CRITICAL WARNING 🚨"),
+            urwid.Divider(),
+            urwid.Text(f"You are about to PERMANENTLY DELETE:"),
+            urwid.Text(f"Calendar: {calendar_name}"),
+            urwid.Divider(),
+            urwid.Text(event_info),
+            urwid.Text("This action CANNOT BE UNDONE!"),
+            urwid.Divider(),
+            urwid.Text("To confirm, type the calendar name exactly:"),
+            urwid.AttrMap(name_edit, 'edit', 'edit focused'),
+            urwid.Divider(),
+            NColumns([
+                button('🗑️  DELETE FOREVER', on_press=confirm_deletion, padding_left=0),
+                button('Cancel', on_press=cancel, padding_right=0),
+            ], outermost=True)
+        ]
+        
+        overlay = urwid.Overlay(
+            urwid.LineBox(urwid.Pile(lines), title="🚨 CRITICAL WARNING 🚨"), self,
+            'center', ('relative', 80), 'middle', ('relative', 90)
+        )
+        self.window.open(overlay)
+    
+    def _perform_calendar_deletion(self, calendar_name):
+        """Actually delete the calendar after all confirmations."""
+        try:
+            # Check if this is a synced calendar that requires extra cleanup
+            sync_type = self._detect_sync_type(calendar_name)
+            
+            # 1. Handle synced calendar cleanup first
+            if sync_type:
+                self._cleanup_synced_calendar(calendar_name, sync_type)
+            
+            # 2. Remove from khal config
+            config_path = os.path.expanduser('~/.config/khal/config')
+            with open(config_path, 'r') as f:
+                lines = f.readlines()
+            
+            # Find and remove the calendar section
+            new_lines = []
+            skip_lines = False
+            for i, line in enumerate(lines):
+                if line.strip() == f'[[{calendar_name}]]':
+                    skip_lines = True
+                    continue
+                elif line.startswith('[') and skip_lines:
+                    skip_lines = False
+                    new_lines.append(line)
+                elif not skip_lines:
+                    new_lines.append(line)
+            
+            # Write back the config
+            with open(config_path, 'w') as f:
+                f.writelines(new_lines)
+            
+            # 2. Delete the calendar directory
+            import shutil
+            calendar_path = os.path.expanduser(f'~/.local/share/radicale/collections/collection-root/darchu/{calendar_name}')
+            if os.path.exists(calendar_path):
+                shutil.rmtree(calendar_path)
+            
+            # 3. Remove from current collection
+            if calendar_name in self.collection._calendars:
+                del self.collection._calendars[calendar_name]
+            if calendar_name in self.collection._storages:
+                del self.collection._storages[calendar_name]
+            
+            # 4. Remove from backend
+            sql_s = 'DELETE FROM calendars WHERE calendar = ?;'
+            self.collection._backend.sql_ex(sql_s, (calendar_name,))
+            if calendar_name in self.collection._backend.calendars:
+                self.collection._backend.calendars.remove(calendar_name)
+            
+            # 5. Restart Radicale
+            import subprocess
+            try:
+                subprocess.run(['systemctl', '--user', 'restart', 'radicale'], 
+                              capture_output=True, check=False)
+            except:
+                pass
+            
+            # 6. Refresh UI
+            self._refresh_ui()
+            
+            # Success message and close dialogs
+            self.window.alert(('light green', f'Calendar "{calendar_name}" has been permanently deleted.'))
+            self.window.backtrack()  # Close warning dialog
+            self.window.backtrack()  # Close selection dialog
+            
+        except Exception as e:
+            self.window.alert(('alert', f'Error deleting calendar: {str(e)}'))
+    
+    def _detect_sync_type(self, calendar_name):
+        """Detect what type of sync service this calendar uses by checking vdirsyncer config."""
+        vdir_config_path = os.path.expanduser('~/.config/vdirsyncer/config')
+        if not os.path.exists(vdir_config_path):
+            return None
+        
+        try:
+            import configparser
+            config = configparser.ConfigParser()
+            config.read(vdir_config_path)
+            
+            # Look through all pair sections
+            for section_name in config.sections():
+                if not section_name.startswith('pair '):
+                    continue
+                    
+                pair_config = config[section_name]
+                storages = []
+                for key in ['a', 'b']:
+                    if key in pair_config:
+                        storages.append(pair_config[key])
+                
+                # Check if any storage in this pair references our calendar
+                calendar_found = False
+                has_remote_storage = False
+                service_type = None
+                
+                for storage_name in storages:
+                    if storage_name in config.sections():
+                        storage_config = config[storage_name]
+                        storage_type = storage_config.get('type', '')
+                        
+                        # Check if this storage involves our calendar
+                        if storage_type == 'google_calendar':
+                            # For Google Calendar, we need to check if this pair is for our specific calendar
+                            # by looking at the local storage URL in the same pair
+                            for other_storage_name in storages:
+                                if other_storage_name != storage_name and other_storage_name in config.sections():
+                                    other_config = config[other_storage_name]
+                                    if ('url' in other_config and 
+                                        (other_config['url'].endswith(f'/{calendar_name}/') or 
+                                         other_config['url'].endswith(f'/{calendar_name}'))):
+                                        return 'google_sync'
+                        elif 'url' in storage_config:
+                            url = storage_config['url']
+                            # Check for exact calendar match in URL path (not substring)
+                            if url.endswith(f'/{calendar_name}/') or url.endswith(f'/{calendar_name}'):
+                                calendar_found = True
+                                url = url.lower()
+                            
+                            # Check if it's a remote service (not localhost)
+                            if not ('localhost' in url or '127.0.0.1' in url):
+                                has_remote_storage = True
+                                if 'google' in url:
+                                    service_type = 'google_sync'
+                                elif 'outlook' in url or 'hotmail' in url or 'live.com' in url:
+                                    service_type = 'outlook_sync'
+                                elif 'icloud' in url or 'apple.com' in url:
+                                    service_type = 'icloud_sync'
+                                else:
+                                    service_type = 'generic_sync'
+                
+                # If we found the calendar and it has remote storage, return the service type
+                if calendar_found and has_remote_storage and service_type:
+                    return service_type
+                    
+        except Exception as e:
+            pass
+            
+        return None  # Local calendar or not found
+    
+    def _cleanup_synced_calendar(self, calendar_name, sync_type):
+        """Clean up sync components for this specific calendar only."""
+        import subprocess
+        
+        try:
+            service_name = sync_type.replace('_', ' ').title()
+            cleanup_actions = []
+            
+            # 1. Stop only the specific timer for this calendar
+            specific_timer = f'vdirsyncer-{calendar_name.lower()}.timer'
+            result = subprocess.run(['systemctl', '--user', 'disable', '--now', specific_timer], 
+                                  capture_output=True, check=False)
+            if result.returncode == 0:
+                cleanup_actions.append(f'Stopped {specific_timer}')
+            
+            # 2. Clean up vdirsyncer config sections (only for this calendar)
+            if self._clean_vdirsyncer_config(calendar_name, sync_type):
+                cleanup_actions.append('Removed vdirsyncer config sections')
+            
+            # 3. Clean up authentication tokens (only specific ones)
+            token_count = self._clean_auth_tokens(calendar_name, sync_type)
+            if token_count > 0:
+                cleanup_actions.append(f'Removed {token_count} auth token(s)')
+            
+            # 4. Clean only calendar-specific status cache (not the whole directory!)
+            status_cleaned = self._clean_specific_status_cache(calendar_name)
+            if status_cleaned:
+                cleanup_actions.append('Cleaned sync status cache')
+            
+            if cleanup_actions:
+                actions_text = ', '.join(cleanup_actions)
+                self.window.alert(('light cyan', f'{service_name} cleanup: {actions_text}'))
+            else:
+                self.window.alert(('light cyan', f'No {service_name} sync components found to clean up'))
+            
+        except Exception as e:
+            self.window.alert(('alert', f'Warning: Some sync cleanup failed: {str(e)}'))
+    
+    def _clean_vdirsyncer_config(self, calendar_name, sync_type):
+        """Remove vdirsyncer config sections related to this specific calendar."""
+        vdir_config_path = os.path.expanduser('~/.config/vdirsyncer/config')
+        if not os.path.exists(vdir_config_path):
+            return False
+        
+        try:
+            with open(vdir_config_path, 'r') as f:
+                lines = f.readlines()
+            
+            # Find and remove sections that specifically mention this calendar name
+            new_lines = []
+            skip_section = False
+            sections_removed = False
+            
+            for line in lines:
+                line_strip = line.strip().lower()
+                
+                # Check if this section header specifically mentions our calendar (exact match)
+                if line.startswith('['):
+                    # Extract section name and check for exact calendar match
+                    section_content = line_strip.strip('[]')
+                    if (calendar_name.lower() == section_content or
+                        section_content == f'pair {calendar_name.lower()}_sync' or
+                        section_content == f'storage {calendar_name.lower()}_local' or
+                        section_content == f'storage {calendar_name.lower()}_remote'):
+                        skip_section = True
+                        sections_removed = True
+                        continue
+                
+                # End of section (new section starts)
+                elif line.startswith('[') and skip_section:
+                    skip_section = False
+                    new_lines.append(line)
+                
+                # Also check section content for calendar-specific paths
+                elif not skip_section:
+                    # Check for exact calendar path match (not just substring)
+                    if 'path' in line_strip:
+                        # Extract the path value
+                        if '=' in line:
+                            path_value = line.split('=', 1)[1].strip().strip('"').lower()
+                            # Check if this path ends with our specific calendar name
+                            if (path_value.endswith(f'/{calendar_name.lower()}/') or 
+                                path_value.endswith(f'/{calendar_name.lower()}') or
+                                path_value == calendar_name.lower()):
+                                # Go back and remove this section
+                                section_start = len(new_lines) - 1
+                                while section_start >= 0 and not new_lines[section_start].startswith('['):
+                                    section_start -= 1
+                                if section_start >= 0:
+                                    new_lines = new_lines[:section_start]
+                                    sections_removed = True
+                                skip_section = True
+                                continue
+                    new_lines.append(line)
+            
+            # Only write back if we actually removed something
+            if sections_removed:
+                with open(vdir_config_path, 'w') as f:
+                    f.writelines(new_lines)
+                return True
+                
+        except Exception:
+            pass
+            
+        return False
+    
+    def _clean_auth_tokens(self, calendar_name, sync_type):
+        """Clean up authentication tokens only if this is the last calendar using them."""
+        # Always check for calendar-specific tokens
+        token_patterns = [
+            f'~/.local/share/vdirsyncer/{calendar_name.lower()}_token',
+        ]
+        
+        # Only remove service tokens if this is the ONLY calendar using that service
+        if sync_type in ['google_sync', 'outlook_sync', 'icloud_sync']:
+            service_token_file = f'~/.local/share/vdirsyncer/{sync_type.split("_")[0]}_token'
+            
+            # Check if other calendars are still using this service
+            if not self._other_calendars_use_service(calendar_name, sync_type):
+                token_patterns.append(service_token_file)
+        
+        removed_count = 0
+        for pattern in token_patterns:
+            token_file = os.path.expanduser(pattern)
+            if os.path.exists(token_file):
+                os.remove(token_file)
+                removed_count += 1
+                
+        return removed_count
+        
+    def _clean_specific_status_cache(self, calendar_name):
+        """Clean only status cache entries specifically related to this calendar."""
+        status_dir = os.path.expanduser('~/.local/share/vdirsyncer/status')
+        if not os.path.exists(status_dir):
+            return False
+            
+        cleaned = False
+        try:
+            # Look for files/dirs that are specifically for this calendar
+            for item in os.listdir(status_dir):
+                item_path = os.path.join(status_dir, item)
+                item_lower = item.lower()
+                calendar_lower = calendar_name.lower()
+                
+                # Match ONLY exact calendar name with proper delimiters (avoid substring matches)
+                if (item_lower == calendar_lower or
+                    (item_lower.startswith(calendar_lower) and 
+                     len(item_lower) > len(calendar_lower) and
+                     item_lower[len(calendar_lower)] in ['_', '.', '-']) or
+                    (item_lower.endswith(calendar_lower) and 
+                     len(item_lower) > len(calendar_lower) and
+                     item_lower[-(len(calendar_lower) + 1)] in ['_', '.', '-'])):
+                    
+                    if os.path.isfile(item_path):
+                        os.remove(item_path)
+                        cleaned = True
+                    elif os.path.isdir(item_path):
+                        shutil.rmtree(item_path)
+                        cleaned = True
+        except Exception:
+            pass
+            
+        return cleaned
+        
+    def _other_calendars_use_service(self, calendar_to_delete, sync_type):
+        """Check if any other calendars are using the same sync service."""
+        try:
+            for cal_name in self.collection._calendars.keys():
+                if cal_name != calendar_to_delete:
+                    other_sync_type = self._detect_sync_type(cal_name)
+                    if other_sync_type == sync_type:
+                        return True
+        except Exception:
+            # If we can't check, err on the side of caution - don't delete tokens
+            return True
+        return False
+        
+    def _refresh_ui(self):
+        """Rebuild the entire UI to reflect calendar filtering changes."""
+        # Store current state
+        current_date = dt.date.today()
+        current_focus = 0
+        try:
+            old_elistbox = self.eventscolumn.original_widget.elistbox
+            current_date = getattr(old_elistbox, 'current_date', dt.date.today())
+            current_focus = getattr(old_elistbox.body, 'focus', 0)
+        except:
+            pass
+        
+        # Recreate all UI components from scratch
+        ContainerWidget = linebox[self._conf['view']['frame']]
+        if self._conf['view']['dynamic_days']:
+            Walker = DayWalker
+        else:
+            Walker = StaticDayWalker
+            
+        # Create new daywalker
+        new_daywalker = Walker(
+            current_date, eventcolumn=self, conf=self._conf,
+            delete_status=self.delete_status, collection=self.collection,
+        )
+        
+        # Create new elistbox
+        new_elistbox = DListBox(
+            new_daywalker, parent=self, conf=self._conf,
+            delete_status=self.delete_status,
+            toggle_delete_all=self.toggle_delete_all,
+            toggle_delete_instance=self.toggle_delete_instance,
+            toggle_delete_future=self.toggle_delete_future,
+            dynamic_days=self._conf['view']['dynamic_days'],
+        )
+        
+        # Create new events column
+        new_eventscolumn = ContainerWidget(
+            CAttrMap(EventColumn(pane=self, elistbox=new_elistbox),
+                     'eventcolumn',
+                     'eventcolumn focus',
+                     ),
+        )
+        
+        # Recreate calendar
+        calendar = CAttrMap(CalendarWidget(
+            on_date_change=new_eventscolumn.original_widget.set_focus_date,
+            keybindings=self._conf['keybindings'],
+            on_press=dict.fromkeys(self._conf['keybindings']['new'], self.new_event),
+            firstweekday=self._conf['locale']['firstweekday'],
+            weeknumbers=self._conf['locale']['weeknumbers'],
+            monthdisplay=self._conf['view']['monthdisplay'],
+            get_styles=self.collection.get_styles
+        ), 'calendar', 'calendar focus')
+        
+        # Hook up callbacks
+        if self._conf['view']['dynamic_days']:
+            new_elistbox.set_focus_date_callback = calendar.set_focus_date
+        else:
+            new_elistbox.set_focus_date_callback = lambda _: None
+            
+        new_calendar = ContainerWidget(calendar)
+        
+        # Create new columns widget
+        new_columns = NColumns(
+            [(self.lwidth, new_calendar), new_eventscolumn],
+            dividechars=0,
+            box_columns=[0, 1],
+            outermost=True,
+        )
+        
+        # Replace the entire widget hierarchy
+        self.eventscolumn = new_eventscolumn
+        self.calendar = new_calendar
+        self._w = new_columns
+        
+        # Load current date and restore focus
+        new_elistbox.ensure_date(current_date)
+        try:
+            if current_focus < len(new_daywalker):
+                new_daywalker.set_focus(current_focus)
+        except:
+            pass
 
     def render(self, size, focus=False):
         rval = super().render(size, focus)
@@ -1447,6 +2553,20 @@ def start_pane(
             merged[entry[0]] = entry
         return list(merged.values())
 
+    # Add basic color names to palette for color picker
+    # Define entries that set only the foreground color; keep existing background
+    color_names = [
+        'light red', 'dark red', 'light blue', 'dark blue',
+        'light green', 'dark green', 'light cyan', 'dark cyan',
+        'light magenta', 'dark magenta', 'yellow', 'brown',
+        'white', 'black', 'light gray', 'dark gray'
+    ]
+    for cname in color_names:
+        # 6-tuple form: (name, mono, mono_focus, fg, fg_high, bg_high)
+        # Here we only set high-color foreground; leave bg empty to inherit
+        palette.append((cname, '', '', '', cname, ''))
+    
+    
     overwrite = [(key, *values) for key, values in pane._conf['palette'].items()]
     palette = merge_palettes(palette, overwrite)
     loop = urwid.MainLoop(

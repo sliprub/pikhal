@@ -809,6 +809,29 @@ class Event:
         for key in to_pop:
             self._vevents.pop(key)
 
+    def delete_future_instances(self, instance: dt.datetime) -> None:
+        """delete this instance and all future instances from this event
+
+        Modifies the RRULE to end before the specified instance
+        """
+        assert self.recurring
+        from ..icalendar import delete_future_instances
+        delete_future_instances(self._vevents['PROTO'], instance)
+
+        # Also remove any RECURRENCE-ID events at or after this instance
+        to_pop = []
+        for key in self._vevents:
+            if key == 'PROTO':
+                continue
+            try:
+                rec_dt = self._vevents[key].get('RECURRENCE-ID').dt
+                if rec_dt >= instance:
+                    to_pop.append(key)
+            except (TypeError, AttributeError):  # localized/floating datetime mismatch or missing RECURRENCE-ID
+                continue
+        for key in to_pop:
+            self._vevents.pop(key)
+
     @property
     def status(self) -> str:
         return self._vevents[self.ref].get('STATUS', '')

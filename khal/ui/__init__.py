@@ -6,7 +6,6 @@
 # without limitation the rights to use, copy, modify, merge, publish,
 # distribute, sublicense, and/or sell copies of the Software, and to
 # permit persons to whom the Software is furnished to do so, subject to
-import getpass
 # the following conditions:
 #
 # The above copyright notice and this permission notice shall be
@@ -1804,7 +1803,6 @@ class ClassicView(Pane):
             # If reload fails, that's okay - the calendar was still created successfully
             raise e
     
-    def _get_dynamic_calendar_path(self, collection_path, calendar_name):\n        """Calculate calendar path dynamically based on collection structure\"\n        if collection_path and "radicale" in collection_path:\n            # Extract username from existing path or use current user\n            import getpass\n            username = getpass.getuser()\n            # Try to extract username from existing path\n            if "collection-root/" in collection_path:\n                parts = collection_path.split("collection-root/")\n                if len(parts) > 1 and "/" in parts[1]:\n                    username = parts[1].split("/")[0]\n            return os.path.expanduser(f"~/.local/share/radicale/collections/collection-root/{username}/{calendar_name}")\n        else:\n            # Fallback to local storage\n            if os.path.exists(os.path.expanduser("~/.khal/calendars")):\n                return os.path.expanduser(f"~/.khal/calendars/{calendar_name}")\n            else:\n                return os.path.expanduser(f"~/.local/share/khal/calendars/{calendar_name}")
     def _show_delete_calendar_dialog(self):
         """Show dialog to select and delete a calendar with multiple safety confirmations."""
         from .widgets import Choice
@@ -1943,9 +1941,7 @@ class ClassicView(Pane):
             
             # 2. Delete the calendar directory
             import shutil
-            calendar_path = os.path.expanduser(f'{calendar_path}')
-            # Calculate calendar path dynamically based on collection
-            calendar_path = self._get_dynamic_calendar_path(collection_path, calendar_name)
+            calendar_path = os.path.expanduser(f'~/.local/share/radicale/collections/collection-root/$(whoami)/{calendar_name}')
             if os.path.exists(calendar_path):
                 shutil.rmtree(calendar_path)
             

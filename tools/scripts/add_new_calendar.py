@@ -1,3 +1,4 @@
+import getpass
 #!/usr/bin/env python3
 """
 Simple script to add ONE new calendar to khal config safely
@@ -20,7 +21,7 @@ def add_calendar(calendar_uuid, display_name, color='light blue'):
     # Create new calendar section
     new_section = f"""
 [[{display_name}]]
-path = ~/.local/share/radicale/collections/collection-root/darchu/{calendar_uuid}
+path = os.path.expanduser(f"~/.local/share/radicale/collections/collection-root/{getpass.getuser()}/{calendar_uuid}")
 color = {color}
 """
     

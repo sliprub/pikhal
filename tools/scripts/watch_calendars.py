@@ -1,3 +1,4 @@
+import os
 #!/usr/bin/env python3
 """
 Watch for new calendar directories and add them safely to khal config
@@ -21,7 +22,7 @@ def get_existing_calendars():
 
 def check_new_calendars():
     """Check for new calendar directories"""
-    radicale_path = Path.home() / '.local/share/radicale/collections/collection-root/darchu'
+    radicale_path = Path.home() / '.local/share/radicale/collections/collection-root/$(whoami)'
     
     if not radicale_path.exists():
         return
@@ -41,7 +42,7 @@ def check_new_calendars():
                 
                 # Add it safely
                 try:
-                    subprocess.run(['python3', '/home/darchu/khal-fork/add_new_calendar.py', 
+                    subprocess.run(['python3', os.path.join(os.path.dirname(__file__), 'add_new_calendar.py'), 
                                   cal_dir.name, display_name, 'light blue'], 
                                   check=True)
                     print(f"Successfully added {display_name}")

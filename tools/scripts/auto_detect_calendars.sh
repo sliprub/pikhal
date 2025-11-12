@@ -1,6 +1,6 @@
 #!/bin/bash
 
-RADICALE_DIR="$HOME/.local/share/radicale/collections/collection-root/darchu"
+RADICALE_DIR="$HOME/.local/share/radicale/collections/collection-root/$(whoami)"
 KHAL_CONFIG="$HOME/.config/khal/config"
 
 # Check if directories exist
@@ -135,7 +135,7 @@ for calendar_dir in "$RADICALE_DIR"/*; do
                             head -n $((insert_line-1)) "$KHAL_CONFIG"
                             echo ""
                             echo "[[$display_name]]"
-                            echo "path = ~/.local/share/radicale/collections/collection-root/darchu/$calendar_name"
+                            echo "path = ~/.local/share/radicale/collections/collection-root/$(whoami)/$calendar_name"
                             echo "color = $color"
                             tail -n +$insert_line "$KHAL_CONFIG"
                         } > "${KHAL_CONFIG}.tmp" && mv "${KHAL_CONFIG}.tmp" "$KHAL_CONFIG"
@@ -145,7 +145,7 @@ for calendar_dir in "$RADICALE_DIR"/*; do
                             cat "$KHAL_CONFIG"
                             echo ""
                             echo "[[$display_name]]"
-                            echo "path = ~/.local/share/radicale/collections/collection-root/darchu/$calendar_name"
+                            echo "path = ~/.local/share/radicale/collections/collection-root/$(whoami)/$calendar_name"
                             echo "color = $color"
                         } > "${KHAL_CONFIG}.tmp" && mv "${KHAL_CONFIG}.tmp" "$KHAL_CONFIG"
                     fi

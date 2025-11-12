@@ -1,11 +1,11 @@
 #!/bin/bash
 
-RADICALE_DIR="$HOME/.local/share/radicale/collections/collection-root/darchu"
+RADICALE_DIR="$HOME/.local/share/radicale/collections/collection-root/$(whoami)"
 KHAL_CONFIG="$HOME/.config/khal/config"
 
 # Get list of existing calendar UUIDs from config
 get_existing_uuids() {
-    grep "path.*darchu/" "$KHAL_CONFIG" | sed 's|.*darchu/||' | sort
+    grep "path.*$(whoami)/||' | sort
 }
 
 # Get list of calendar directories in Radicale
@@ -22,7 +22,7 @@ add_calendar() {
     sed -i "/\[locale\]/i\\
 \\
 [[$name]]\\
-path = ~/.local/share/radicale/collections/collection-root/darchu/$uuid\\
+path.*$(whoami)/$uuid\\
 color = light blue\\
 " "$KHAL_CONFIG"
     

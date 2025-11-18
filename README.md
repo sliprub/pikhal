@@ -41,7 +41,7 @@ The `tools/` directory contains supplementary utilities:
 ## Installation
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/khal.git
+git clone https://github.com/sliprub/khal.git
 cd khal
 pip install --user .
 ```

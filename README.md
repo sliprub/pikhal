@@ -41,8 +41,8 @@ The `tools/` directory contains supplementary utilities:
 ## Installation
 
 ```bash
-git clone https://github.com/sliprub/khal.git
-cd khal
+git clone https://github.com/sliprub/pikhal.git
+cd pikhal
 pip install --user .
 ```
 
@@ -62,3 +62,15 @@ Run `ikhal` and use the new keyboard shortcuts:
 - **Docker**: Containerized deployment
 
 This enhancement makes ikhal the most versatile terminal calendar application available.
+
+## License
+
+Licensed under the MIT License - see the [COPYING](COPYING) file for details.
+
+## Contributing
+
+Contributions are welcome! Please see the [CONTRIBUTING.rst](CONTRIBUTING.rst) file for guidelines.
+
+## Original Project
+
+This is a fork of [pimutils/khal](https://github.com/pimutils/khal), the original Python CLI calendar application.

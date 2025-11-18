@@ -73,6 +73,8 @@ class CalendarCollection:
                  locale: Optional[LocaleConfiguration]=None,
                  dbpath: Optional[str]=None,
                  ) -> None:
+        # Calendar filtering support - track which calendars to hide
+        self._hidden_calendars = set()
         assert locale
         assert dbpath is not None
         assert calendars is not None
@@ -158,7 +160,13 @@ class CalendarCollection:
         floating_events = self.get_floating(start, end)
         localize = self._locale['local_timezone'].localize
         localized_events = self.get_localized(localize(start), localize(end))
-        return itertools.chain(localized_events, floating_events)
+        all_events = itertools.chain(localized_events, floating_events)
+        
+        # Filter out events from hidden calendars
+        if self._hidden_calendars:
+            return [event for event in all_events if event.calendar not in self._hidden_calendars]
+        else:
+            return all_events
 
     def get_calendars_on(self, day: dt.date) -> list[str]:
         start = dt.datetime.combine(day, dt.time.min)
@@ -168,7 +176,13 @@ class CalendarCollection:
             self._backend.get_floating_calendars(start, end),
             self._backend.get_localized_calendars(localize(start), localize(end)),
         )
-        return list(set(calendars))
+        all_calendars = list(set(calendars))
+        
+        # Filter out hidden calendars for consistent highlighting
+        if self._hidden_calendars:
+            return [cal for cal in all_calendars if cal not in self._hidden_calendars]
+        else:
+            return all_calendars
 
     def update(self, event: Event) -> None:
         """update `event` in vdir and db"""
@@ -256,6 +270,27 @@ class CalendarCollection:
             raise EtagMissmatch()
 
         event.delete_instance(rec_id)
+        self.update(event)
+        return event
+
+    def delete_future_instances(self,
+                               href: str,
+                               etag: Optional[str],
+                               calendar: str,
+                               rec_id: dt.datetime,
+                               ) -> Event:
+        """Delete this and all future recurrence instances from an event
+
+        Modifies the RRULE to end before the specified instance
+        returns the updated event
+        """
+        if self._calendars[calendar]['readonly']:
+            raise ReadOnlyCalendarError()
+        event = self.get_event(href, calendar)
+        if etag and etag != event.etag:
+            raise EtagMissmatch()
+
+        event.delete_future_instances(rec_id)
         self.update(event)
         return event
 

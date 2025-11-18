@@ -123,8 +123,17 @@ class Pane(urwid.WidgetWrap):
     def show_keybindings(self):
         lines = []
         lines.append(urwid.AttrMap(urwid.Text('  Command              Keys'), 'alt header'))
+        
+        # Add configured keybindings from config
         for command, keys in self._conf['keybindings'].items():
             lines.append(urwid.Text(f'  {command:20} {", ".join(keys)}'))
+        
+        # Add our custom keybindings
+        lines.append(urwid.Text('  toggle_calendars     T'))
+        lines.append(urwid.Text('  create_calendar      C'))
+        lines.append(urwid.Text('  delete_calendar      D'))
+        lines.append(urwid.Text('  recolor_calendar     R'))
+        
         self.scrollable_dialog(
             lines,
             title="Press `ESC` to close this window, arrows to scroll",
@@ -192,6 +201,37 @@ class Window(urwid.Frame):
         the previous pane gets redrawn.
         """
         old_pane, cb = self._track.pop()
+        
+        # Check if this is the top-level pane with unsaved changes
+        if not self._track and hasattr(old_pane, 'has_unsaved_changes') and old_pane.has_unsaved_changes():
+            # Show confirmation dialog
+            def save_and_quit(_):
+                if cb:
+                    cb(data)
+                raise urwid.ExitMainLoop()
+            
+            def quit_without_saving(_):
+                raise urwid.ExitMainLoop()
+            
+            def cancel_quit(_):
+                # Put the pane back on the track
+                self._track.append((old_pane, cb))
+                self._update(old_pane)
+            
+            # Create confirmation dialog
+            dialog_text = "You have unsaved changes. What do you want to do?"
+            buttons = [
+                ('Save and quit', save_and_quit),
+                ('Quit without saving', quit_without_saving),
+                ('Cancel', cancel_quit),
+            ]
+            
+            # Put pane back temporarily to show dialog
+            self._track.append((old_pane, cb))
+            self._update(old_pane)
+            old_pane.dialog(dialog_text, buttons)
+            return
+        
         if cb:
             cb(data)
 

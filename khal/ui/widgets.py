@@ -204,11 +204,13 @@ class Choice(urwid.PopUpLauncher):
     def __init__(
         self, choices: list[str], active: str,
         decorate_func=None, overlay_width: int=32, callback=lambda: None,
+        calendar_collection=None
     ) -> None:
         self.choices = choices
         self._callback = callback
         self._decorate = decorate_func or (lambda x: x)
         self._overlay_width = overlay_width
+        self.calendar_collection = calendar_collection
         self.active = self._original = active
 
     def create_pop_up(self):
@@ -217,10 +219,18 @@ class Choice(urwid.PopUpLauncher):
         return pop_up
 
     def get_pop_up_parameters(self):
+        # Smart sizing based on content
+        if len(self.choices) <= 10:
+            max_height = len(self.choices)
+        elif len(self.choices) == 14:  # Exactly 14 = color list
+            max_height = len(self.choices)  # Show all colors at once
+        else:  # 11+ items that aren't the color list
+            max_height = ('relative', 60)  # Use 60% of available height
+        
         return {'left': 0,
                 'top': 1,
                 'overlay_width': self._overlay_width,
-                'overlay_height': len(self.choices)}
+                'overlay_height': max_height}
 
     @property
     def changed(self):
@@ -233,10 +243,38 @@ class Choice(urwid.PopUpLauncher):
     @active.setter
     def active(self, val):
         self._active = val
+        # Check if this is a color name that should be displayed with color
+        is_color = val in ['light red', 'dark red', 'light blue', 'dark blue', 
+                          'light green', 'dark green', 'light cyan', 'dark cyan',
+                          'light magenta', 'dark magenta', 'yellow', 'brown',
+                          'white', 'black', 'light gray', 'dark gray']
+        
+        # Check if this is a calendar name and we have a collection to get its color
+        calendar_color = None
+        if self.calendar_collection and val in getattr(self.calendar_collection, '_calendars', {}):
+            try:
+                calendar_color = self.calendar_collection._calendars[val]['color']
+                # Only use calendar color if it's a valid terminal color name
+                if calendar_color not in ['light red', 'dark red', 'light blue', 'dark blue', 
+                                        'light green', 'dark green', 'light cyan', 'dark cyan',
+                                        'light magenta', 'dark magenta', 'yellow', 'brown',
+                                        'white', 'black', 'light gray', 'dark gray']:
+                    calendar_color = None
+            except:
+                calendar_color = None
+        
         self.button = urwid.Button(self._decorate(self._active))
+        if is_color:
+            # Wrap the button with color attributes
+            self.button = urwid.AttrMap(self.button, attr_map=val, focus_map=val + ' focus')
+        elif calendar_color:
+            # Wrap the button with calendar's color attributes
+            self.button = urwid.AttrMap(self.button, attr_map=calendar_color, focus_map=calendar_color + ' focus')
+        
         urwid.PopUpLauncher.__init__(self, self.button)
-        urwid.connect_signal(self.button, 'click', lambda button: self.open_pop_up())
-
+        # Connect to the inner button if it's wrapped in AttrMap
+        button_widget = self.button.original_widget if (is_color or calendar_color) else self.button
+        urwid.connect_signal(button_widget, 'click', lambda button: self.open_pop_up())
 
 class ChoiceList(urwid.WidgetWrap):
     """A pile of Button() widgets, intended to be used with Choice()"""
@@ -247,21 +285,118 @@ class ChoiceList(urwid.WidgetWrap):
         self._callback = callback
         buttons = []
         for c in parent.choices:
-            buttons.append(
-                button(
-                    parent._decorate(c),
-                    attr_map='popupbg',
-                    focus_map='popupbg focus',
-                    on_press=self.set_choice,
-                    user_data=c,
+            # Check if this choice is a color name that can be used as an attribute
+            is_color = c in ['light red', 'dark red', 'light blue', 'dark blue', 
+                           'light green', 'dark green', 'light cyan', 'dark cyan',
+                           'light magenta', 'dark magenta', 'yellow', 'brown',
+                           'white', 'black', 'light gray', 'dark gray']
+            
+            # Check if this is a calendar name and we have a collection to get its color
+            calendar_color = None
+            if parent.calendar_collection and c in getattr(parent.calendar_collection, '_calendars', {}):
+                try:
+                    calendar_color = parent.calendar_collection._calendars[c]['color']
+                    # Only use calendar color if it's a valid terminal color name
+                    if calendar_color not in ['light red', 'dark red', 'light blue', 'dark blue', 
+                                            'light green', 'dark green', 'light cyan', 'dark cyan',
+                                            'light magenta', 'dark magenta', 'yellow', 'brown',
+                                            'white', 'black', 'light gray', 'dark gray']:
+                        calendar_color = None
+                except:
+                    calendar_color = None
+            
+            if is_color:
+                # Use the color name as both the attribute and text
+                btn = urwid.Button(c)
+                btn = urwid.AttrMap(btn, attr_map=c, focus_map=c)
+                btn = urwid.Padding(btn, left=0, right=0)
+                urwid.connect_signal(btn.original_widget.original_widget, 'click', 
+                                   self.set_choice, user_arg=c)
+                buttons.append(btn)
+            elif calendar_color:
+                # Use the calendar's color for display
+                btn = urwid.Button(parent._decorate(c))
+                btn = urwid.AttrMap(btn, attr_map=calendar_color, focus_map=calendar_color)
+                btn = urwid.Padding(btn, left=0, right=0)
+                urwid.connect_signal(btn.original_widget.original_widget, 'click', 
+                                   self.set_choice, user_arg=c)
+                buttons.append(btn)
+            else:
+                buttons.append(
+                    button(
+                        parent._decorate(c),
+                        attr_map='popupbg',
+                        focus_map='popupbg focus',
+                        on_press=self.set_choice,
+                        user_data=c,
+                    )
                 )
-            )
 
         pile = NPile(buttons, outermost=True)
         num = [num for num, elem in enumerate(parent.choices) if elem == parent.active][0]
         pile.focus_position = num
-        fill = urwid.Filler(pile)
-        urwid.WidgetWrap.__init__(self, urwid.AttrMap(fill, 'popupbg'))
+        
+        # If we have many items, make it scrollable
+        if len(buttons) > 10:  # Changed from 15 to 10
+            walker = urwid.SimpleFocusListWalker(buttons)
+            listbox = urwid.ListBox(walker)
+            listbox.focus_position = num
+            
+            # Create a wrapper that handles more navigation keys
+            class ScrollableChoiceList(urwid.WidgetWrap):
+                def __init__(self, listbox):
+                    super().__init__(urwid.AttrMap(listbox, 'popupbg'))
+                    self.listbox = listbox
+                
+                def keypress(self, size, key):
+                    if key in ['j', 'down']:
+                        return self.listbox.keypress(size, 'down')
+                    elif key in ['k', 'up']:
+                        return self.listbox.keypress(size, 'up')
+                    elif key in ['page down', 'ctrl f']:
+                        return self.listbox.keypress(size, 'page down')
+                    elif key in ['page up', 'ctrl b']:
+                        return self.listbox.keypress(size, 'page up')
+                    else:
+                        return super().keypress(size, key)
+                
+                def mouse_event(self, size, event, button, col, row, focus):
+                    if event == 'mouse press':
+                        if button == 4:  # scroll up
+                            return self.listbox.keypress(size, 'up')
+                        elif button == 5:  # scroll down
+                            return self.listbox.keypress(size, 'down')
+                    return super().mouse_event(size, event, button, col, row, focus)
+            
+            urwid.WidgetWrap.__init__(self, ScrollableChoiceList(listbox))
+        else:
+            # Even for shorter lists, add enhanced navigation
+            class EnhancedChoiceList(urwid.WidgetWrap):
+                def __init__(self, pile_widget):
+                    self.pile = pile_widget
+                    super().__init__(urwid.AttrMap(urwid.Filler(pile_widget), 'popupbg'))
+                
+                def keypress(self, size, key):
+                    if key in ['j']:
+                        return self.pile.keypress(size, 'down')
+                    elif key in ['k']:
+                        return self.pile.keypress(size, 'up')
+                    elif key in ['h']:
+                        return self.pile.keypress(size, 'left')
+                    elif key in ['l']:
+                        return self.pile.keypress(size, 'right')
+                    else:
+                        return super().keypress(size, key)
+                
+                def mouse_event(self, size, event, button, col, row, focus):
+                    if event == 'mouse press':
+                        if button == 4:  # scroll up
+                            return self.pile.keypress(size, 'up')
+                        elif button == 5:  # scroll down
+                            return self.pile.keypress(size, 'down')
+                    return super().mouse_event(size, event, button, col, row, focus)
+            
+            urwid.WidgetWrap.__init__(self, EnhancedChoiceList(pile))
 
     def set_choice(self, button, account):
         self.parent.active = account
